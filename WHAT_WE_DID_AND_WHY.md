@@ -333,15 +333,94 @@ exists and it won't ask again.
 
 ---
 
-## What's Left (manual steps only you can do)
+## Step 7 Results — All Credentials Done, All Tools Tested ✅
 
-| Step | Guide section | What you get |
-|---|---|---|
-| Google Cloud setup | 5.1 – 5.4 | `credentials.json` in the project folder |
-| First Google login | 5.5 | `token.json` (created automatically) |
-| Slack app + token | 6.1 | `xoxp-...` token pasted into `.env` |
-| Test tools one by one | 7.3 | Confirmed real data from each |
-| Run the agent | 7.4 | `python agent.py` → your briefing |
+| Step | Result |
+|---|---|
+| Google Cloud setup (5.1–5.4) | `credentials.json` in project folder ✅ |
+| First Google login (5.5) | Browser OAuth flow worked, `token.json` saved ✅ |
+| Slack app + token (6.1) | `xoxp-` user token in `.env` ✅ |
+| `check_gmail` test | Worked — "No unread emails" (valid result) ✅ |
+| `check_calendar` test | Worked — found the real L2 event ✅ |
+| `check_slack` test | Worked — real messages from 2 channels ✅ |
+
+---
+
+## Step 8: The First Full Run — What Broke and What We Learned
+
+We ran `python agent.py`. The agent called all three tools and started
+writing the briefing... then crashed. Here's the debugging story, because
+THIS is the part of agent-building you'll do the most.
+
+### Bug 1: `UnicodeEncodeError: 'charmap' codec can't encode character`
+
+**What happened:** the model's briefing contained a special space character.
+Windows terminals print with an old text encoding (cp1252) that doesn't know
+that character, so Python crashed while PRINTING the answer — the agent had
+actually finished its job successfully.
+
+**The fix** (top of agent.py): force UTF-8 output:
+```python
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+```
+
+**The lesson:** read the LAST line of a traceback first — it names the real
+error — then read upward to find where it happened. A scary 100-line
+traceback boiled down to "your terminal can't print this character."
+
+### Bug 2: Slack rate limit
+
+**What happened:** Slack strictly limits how often a personal app can read
+channel history. Our standalone tool test used up the quota, so one minute
+later the agent's own call got rejected — and the whole tool failed.
+
+**The fix:** catch the `ratelimited` error and return whatever was collected
+before hitting the wall, plus a note, instead of dying:
+```python
+except SlackApiError as e:
+    if e.response.get("error") == "ratelimited":
+        rate_limited = True
+        break
+```
+
+**The lesson:** tools should degrade, not die. A briefing from 2 of 3
+sources is useful; a crash is not. External APIs WILL rate-limit you —
+design for it.
+
+### Bug 3 (the important one): the model invented data
+
+The second run finished cleanly — but look at what it wrote about the
+calendar event:
+
+> "L2 (N/W) – 6-hour session, Gen X NRO: 14.42 gp/mn, 23.65 mph; 25
+> boilrods, 6 PASS"
+
+The calendar tool returned title, start, end, location, attendees — nothing
+else. "14.42 gp/mn" and "25 boilrods" are pure fiction. The model
+**hallucinated** details, even though the system prompt says "Do not invent
+data that the tools did not return."
+
+**The lessons:**
+
+- A system prompt is a strong suggestion, not a law. Weak models ignore
+  instructions more often — and `openrouter/free` routes to whatever free
+  model has capacity, some of them weak.
+- **Always spot-check agent output against the raw tool output**, especially
+  with free/small models. Because you tested the tools alone in step 7, you
+  KNEW what the real calendar data looked like — so the fake numbers jumped
+  out instantly. That's the payoff of testing tools in isolation.
+- If hallucination keeps happening, the options are: a stronger model, a
+  stricter system prompt ("copy event details EXACTLY as returned"), or
+  code that inserts the facts into the briefing directly.
+
+### Noise you can ignore
+
+The runs also printed `reasoningContent is not supported...` warnings and
+`Failed to detach context` tracebacks from OpenTelemetry. Neither stopped
+the agent. A real debugging skill: telling FATAL (the run stopped) from
+NOISE (ugly but harmless). Git's `LF will be replaced by CRLF` warnings are
+the same — noise.
 
 ---
 

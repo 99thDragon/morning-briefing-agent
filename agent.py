@@ -5,7 +5,14 @@ morning briefing. See WHAT_WE_DID_AND_WHY.md for a plain-English walkthrough.
 """
 
 import os
+import sys
 from datetime import datetime, timedelta, timezone
+
+# Windows terminals default to a legacy encoding (cp1252) that crashes on
+# special characters the model may emit. Force UTF-8 output.
+if sys.stdout.encoding and sys.stdout.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
 from strands import Agent, tool
@@ -165,6 +172,7 @@ def check_slack(hours_back: int = 12, max_channels: int = 5) -> str:
     recently active ones, and returns up to 5 messages per channel.
     """
     from slack_sdk import WebClient
+    from slack_sdk.errors import SlackApiError
 
     if not SLACK_BOT_TOKEN or SLACK_BOT_TOKEN.startswith("xoxp-your"):
         return (
@@ -193,16 +201,30 @@ def check_slack(hours_back: int = 12, max_channels: int = 5) -> str:
         return "You are not a member of any Slack channels."
 
     # Pull recent history per channel, keep only channels with fresh messages.
+    # Slack rate-limits history reads heavily; if we get cut off, return what
+    # we collected so far instead of failing the whole tool.
     active = []
+    rate_limited = False
     for channel in channels:
-        history = client.conversations_history(
-            channel=channel["id"], oldest=str(oldest), limit=5
-        )
+        try:
+            history = client.conversations_history(
+                channel=channel["id"], oldest=str(oldest), limit=5
+            )
+        except SlackApiError as e:
+            if e.response.get("error") == "ratelimited":
+                rate_limited = True
+                break
+            raise
         messages = history.get("messages", [])
         if messages:
             active.append((channel["name"], messages))
 
     if not active:
+        if rate_limited:
+            return (
+                "Slack rate limit hit before any messages could be fetched. "
+                "Try again in a minute."
+            )
         return f"No Slack messages in the last {hours_back} hours."
 
     # Most recently active channels first, capped at max_channels.
@@ -217,6 +239,9 @@ def check_slack(hours_back: int = 12, max_channels: int = 5) -> str:
             text = (msg.get("text") or "")[:200]
             lines.append(f"  [{user}] {text}")
         lines.append("")
+
+    if rate_limited:
+        lines.append("(Note: Slack rate limit hit — some channels were skipped.)")
 
     return "\n".join(lines)
 
